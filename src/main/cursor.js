@@ -5,6 +5,7 @@
 'use strict';
 
 const { nativeImage } = require('electron');
+const { windowHandle } = require('./windows');
 
 const FAKE = !!process.env.LOCALCORD_FAKE_CURSOR;
 const INTERVAL = 16; // ~60 раз в секунду: дёшево, а движение плавное
@@ -45,12 +46,6 @@ function fakeBackend() {
     },
     shape: () => ({ w, h, hx: 0, hy: 0, bgra }),
   };
-}
-
-/** Номер окна из id источника Electron: "window:197442:0" → 197442 */
-function windowHandle(sourceId) {
-  const m = /^window:(\d+):/.exec(String(sourceId || ''));
-  return m ? Number(m[1]) : 0;
 }
 
 let timer = null;

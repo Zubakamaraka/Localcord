@@ -6,16 +6,23 @@
 'use strict';
 
 const http = require('http');
+const net = require('net');
+const tls = require('tls');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
 const { Server } = require('socket.io');
+const cert = require('./cert');
 
 const MAX_TEXT = 4000;             // символов в сообщении
 const HISTORY_LIMIT = 1000;        // сообщений на канал хранится на диске
 const HISTORY_PAGE = 50;           // сообщений за одну подгрузку
 const ORPHAN_UPLOAD_MS = 60 * 60 * 1000; // загруженные, но не отправленные файлы
+const REPLY_PREVIEW = 160;         // символов исходного сообщения в ответе
+const REACTIONS_MAX = 20;          // разных реакций на одном сообщении
+const REACTION_RATE_MAX = 25;      // нажатий на реакции за окно
+const FEATURES = ['replies', 'reactions']; // по этому списку клиент понимает, что показывать
 const RATE_WINDOW_MS = 5000;
 const RATE_MAX = 12;               // сообщений за окно
 const COLORS = ['#5865f2', '#eb459e', '#3ba55c', '#faa61a', '#ed4245', '#00a8fc', '#9b59b6', '#1abc9c'];
@@ -83,6 +90,12 @@ function cleanProfile(user, data) {
   return p;
 }
 
+// Реакция — один эмодзи (возможно, составной: флаг, оттенок кожи, семья)
+function cleanEmoji(v) {
+  if (typeof v !== 'string' || v.length > 24) return null;
+  return /^[\p{Extended_Pictographic}\p{Emoji_Component}]+$/u.test(v) && /[\p{Extended_Pictographic}\p{Regional_Indicator}]/u.test(v) ? v : null;
+}
+
 function cleanFileName(name) {
   let n = String(name || 'file').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim();
   if (!n || n === '.' || n === '..') n = 'file';
@@ -128,6 +141,8 @@ class JsonFile {
  * @param {string} [opts.installerPath]  установщик для раздачи обновлений
  * @param {string} [opts.adminKey]       секрет владельца: с ним вход без пароля и с правами хоста по любому адресу
  * @param {string} [opts.lang='ru']      язык названий каналов нового сервера ('ru' | 'en')
+ * @param {string} [opts.tlsDir]         папка для сертификата шифрования (по умолчанию — dataDir)
+ * @param {boolean} [opts.tls=true]      принимать шифрованные подключения (обычные принимаются всегда)
  * @param {number} [opts.maxFileMB=4096]
  * @param {boolean} [opts.persist=true]  хранить историю на диске
  * @param {function} [opts.log]
@@ -142,6 +157,7 @@ async function createServer(opts = {}) {
     installerPath: null,
     adminKey: '',
     lang: 'ru',
+    tls: true,
     maxFileMB: 4096,
     persist: true,
     rateMax: RATE_MAX,
@@ -257,6 +273,8 @@ async function createServer(opts = {}) {
       users: users.size,
       update: installerAvailable(),
       maxFileMB: cfg.maxFileMB,
+      tls: !!tlsServer,
+      features: FEATURES,
     };
   }
 
@@ -374,6 +392,39 @@ async function createServer(opts = {}) {
     res.writeHead(404); res.end();
   });
 
+  // ---------- шифрование ----------
+  // На одном порту живут оба вида подключений: по первому байту видно, TLS это или обычный HTTP.
+  // Так версии до 2.4 и телефоны продолжают входить как раньше, а порт и брандмауэр не меняются.
+  let tlsServer = null;
+  if (cfg.tls) {
+    try {
+      const pair = cert.loadOrCreate(cfg.tlsDir || dirs.root);
+      tlsServer = tls.createServer({ key: pair.key, cert: pair.cert, minVersion: 'TLSv1.2', ALPNProtocols: ['http/1.1'] },
+        s => { s.on('error', () => s.destroy()); httpServer.emit('connection', s); });
+      tlsServer.on('tlsClientError', (e, s) => s.destroy());
+    } catch (e) { cfg.log('Шифрование недоступно:', e.message); } // чат важнее: сервер работает и без него
+  }
+  const sockets = new Set(); // все открытые подключения — чтобы остановка сервера никого не ждала
+  const front = net.createServer({ allowHalfOpen: true, noDelay: true }, s => {
+    const drop = () => s.destroy();
+    s.on('error', drop);
+    s.on('end', drop);
+    s.setTimeout(10000, drop); // подключились и молчат
+    sockets.add(s);
+    s.once('close', () => sockets.delete(s));
+    s.once('data', first => {
+      s.pause();
+      s.setTimeout(0);
+      s.off('timeout', drop);
+      s.off('end', drop);
+      s.off('error', drop);
+      s.unshift(first);
+      const secure = tlsServer && first[0] === 0x16;
+      (secure ? tlsServer : httpServer).emit('connection', s);
+      if (!secure) process.nextTick(() => s.resume());
+    });
+  });
+
   // ---------- Socket.IO ----------
   const io = new Server(httpServer, {
     cors: { origin: '*' },
@@ -419,6 +470,7 @@ async function createServer(opts = {}) {
   io.on('connection', socket => {
     const addr = socket.handshake.address;
     let rate = [];
+    let reactionRate = [];
 
     socket.on('join', (data, ack) => {
       const reply = typeof ack === 'function' ? ack : () => {};
@@ -527,6 +579,12 @@ async function createServer(opts = {}) {
         attachments,
         ts: now,
       };
+      // Ответ: вместе с сообщением хранится короткая выдержка из исходного — оно может быть далеко в истории
+      const src = typeof data.replyTo === 'string' ? history(ch.id).data.find(m => m.id === data.replyTo) : null;
+      if (src) {
+        msg.reply = { id: src.id, author: src.author, text: src.text.slice(0, REPLY_PREVIEW) };
+        if (src.attachments?.length) msg.reply.file = src.attachments[0].name;
+      }
       const h = history(ch.id);
       h.data.push(msg);
       if (h.data.length > HISTORY_LIMIT) {
@@ -547,9 +605,40 @@ async function createServer(opts = {}) {
       const msg = h.data[idx];
       if (msg.author.clientId !== user.clientId && !user.isAdmin) return;
       h.data.splice(idx, 1);
+      // удалённый текст не должен остаться в выдержках ответов
+      for (const m of h.data) if (m.reply && m.reply.id === id) m.reply = { id, deleted: true };
       deleteUploadFiles(msg.attachments);
       if (cfg.persist) h.save();
       io.to('authed').emit('message-deleted', { channel: ch.id, id });
+    });
+
+    // Реакция: on=true — поставить, false — убрать. Хранится как [{ e: эмодзи, u: [clientId…] }]
+    on('reaction', (user, { channel, id, emoji, on: want } = {}, ack) => {
+      const reply = typeof ack === 'function' ? ack : () => {};
+      const ch = channels.get(channel);
+      const e = cleanEmoji(emoji);
+      if (!ch || ch.type !== 'text' || !e) return reply({ ok: false, error: 'bad-request' });
+      const now = Date.now();
+      reactionRate = reactionRate.filter(ts => now - ts < RATE_WINDOW_MS);
+      if (reactionRate.length >= REACTION_RATE_MAX) return reply({ ok: false, error: 'rate' });
+      reactionRate.push(now);
+      const h = history(ch.id);
+      const msg = h.data.find(m => m.id === id);
+      if (!msg) return reply({ ok: false, error: 'no-message' });
+      const list = msg.reactions || [];
+      const cur = list.find(r => r.e === e);
+      const has = !!cur && cur.u.includes(user.clientId);
+      if (has === !!want) return reply({ ok: true });
+      if (want) {
+        if (cur) cur.u.push(user.clientId);
+        else if (list.length >= REACTIONS_MAX) return reply({ ok: false, error: 'too-many' });
+        else list.push({ e, u: [user.clientId] });
+      } else cur.u = cur.u.filter(c => c !== user.clientId);
+      msg.reactions = list.filter(r => r.u.length);
+      if (!msg.reactions.length) delete msg.reactions;
+      if (cfg.persist) h.save();
+      io.to('authed').emit('reaction', { channel: ch.id, id, reactions: msg.reactions || [] });
+      reply({ ok: true });
     });
 
     on('typing', (user, { channel } = {}) => {
@@ -717,14 +806,14 @@ async function createServer(opts = {}) {
 
   await new Promise((resolve, reject) => {
     const onErr = err => reject(err);
-    httpServer.once('error', onErr);
-    httpServer.listen(cfg.port, cfg.host, () => {
-      httpServer.off('error', onErr);
+    front.once('error', onErr);
+    front.listen(cfg.port, cfg.host, () => {
+      front.off('error', onErr);
       resolve();
     });
   });
 
-  const port = httpServer.address().port;
+  const port = front.address().port;
   cfg.log(`Сервер "${cfg.name}" запущен на порту ${port}`);
 
   return {
@@ -748,9 +837,12 @@ async function createServer(opts = {}) {
         for (const h of histories.values()) if (h.timer) h.flush();
       }
       // без disconnectSockets: клиенты увидят обрыв связи и сами переподключатся, когда сервер вернётся
-      const closed = new Promise(r => io.close(() => r()));
+      const closed = new Promise(r => front.close(() => r()));
+      const ioClosed = new Promise(r => io.close(() => r()));
       // не ждём «висящие» keep-alive соединения (загрузки/скачивания) — рвём их
       httpServer.closeAllConnections?.();
+      await ioClosed;
+      for (const s of sockets) s.destroy();
       await closed;
     },
   };

@@ -8,6 +8,8 @@ const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
 const { io } = require('socket.io-client');
+const secure = require('../src/main/secure');
+const windows = require('../src/main/windows');
 const { createServer } = require('../src/server/server');
 const { discover, startResponder, mergeReplies, localAddresses } = require('../src/server/discovery');
 const { parseReleases, downloadRelease } = require('../src/main/updater');
@@ -348,6 +350,135 @@ function httpReq(method, url, { headers = {}, body } = {}) {
   await assert.rejects(downloadRelease({ version: '9.9.9', exe: { url: 'http://evil.example/LocalCord-Setup.exe', size: 1 } }, path.join(tmp, 'upd')), /bad-url/);
   await assert.rejects(downloadRelease({ version: '9.9.9', exe: null }, path.join(tmp, 'upd')), /no-installer/);
   step('список выпусков разбирается; установщик берётся только с github.com');
+
+  // ---------- ответы и реакции ----------
+  {
+  const tlsDir = path.join(tmp, 'tls');
+  const srv6 = await createServer({ port: 0, dataDir: path.join(tmp, 'd6'), tlsDir, password: 'pw', rateMax: 100, log: () => {} });
+  const u1 = client(srv6.port), u2 = client(srv6.port);
+  await Promise.all([once(u1, 'connect'), once(u2, 'connect')]);
+  const j1 = await req(u1, 'join', { username: 'Аня', clientId: 'r1', password: 'pw' });
+  await req(u2, 'join', { username: 'Боря', clientId: 'r2', password: 'pw' });
+  assert.deepEqual(j1.server.features, ['replies', 'reactions']);
+  const orig = await req(u1, 'message', { channel: 'general', text: 'секрет '.repeat(60) });
+  let got = once(u1, 'message');
+  await req(u2, 'message', { channel: 'general', text: 'ответ', replyTo: orig.id });
+  const rep = await got;
+  assert.equal(rep.reply.id, orig.id); assert.equal(rep.reply.author.username, 'Аня'); assert.equal(rep.reply.text.length, 160);
+  got = once(u1, 'message');
+  await req(u2, 'message', { channel: 'general', text: 'ответ в никуда', replyTo: 'нет-такого' });
+  assert.equal((await got).reply, undefined);
+  step('ответ хранит выдержку исходного сообщения');
+
+  const react = (s, emoji, on, id = rep.id) => req(s, 'reaction', { channel: 'general', id, emoji, on });
+  assert.ok((await react(u1, '👍', true)).ok); assert.ok((await react(u1, '👍', true)).ok);
+  got = once(u1, 'reaction');
+  await react(u2, '👍', true);
+  assert.deepEqual((await got).reactions, [{ e: '👍', u: ['r1', 'r2'] }]);
+  for (const e of ['❤️', '👨‍👩‍👧', '🇷🇺', '👋🏽']) assert.ok((await react(u1, e, true)).ok, e);
+  for (const e of ['<b>', '123', 'ok', '', null, '👍'.repeat(20), '__proto__']) assert.equal((await react(u1, e, true)).ok, false, String(e));
+  await react(u1, '👍', false); await react(u2, '👍', false);
+  let hist = (await req(u2, 'history', { channel: 'general' })).messages.find(m => m.id === rep.id);
+  assert.deepEqual(hist.reactions.map(r => r.e), ['❤️', '👨‍👩‍👧', '🇷🇺', '👋🏽']);
+  step('реакции: поставить, убрать, хранение; не-эмодзи отклоняются');
+
+  got = once(u2, 'message-deleted');
+  u1.emit('message-delete', { channel: 'general', id: orig.id });
+  await got;
+  hist = (await req(u2, 'history', { channel: 'general' })).messages.find(m => m.id === rep.id);
+  assert.deepEqual(hist.reply, { id: orig.id, deleted: true });
+  step('удалённое сообщение не остаётся в выдержке ответа');
+  let limited = false;
+  for (let i = 0; i < 30 && !limited; i++) limited = (await react(u2, '🔥', i % 2 === 0)).error === 'rate';
+  assert.ok(limited);
+  step('частые реакции ограничиваются');
+
+  // ---------- шифрование ----------
+  const addr6 = `127.0.0.1:${srv6.port}`;
+  const pr = await secure.probe(addr6);
+  assert.ok(pr.ok); assert.equal(pr.id, srv6.id); assert.match(pr.fp, /^sha256\//);
+  const sec = io(`https://${addr6}`, { transports: ['websocket'], reconnection: false, forceNew: true, rejectUnauthorized: false });
+  await once(sec, 'connect');
+  const js = await req(sec, 'join', { username: 'Тайный', clientId: 'r3', password: 'pw' });
+  assert.ok(js.ok); assert.equal(js.server.tls, true); assert.equal(js.me.isHost, true);
+  got = once(sec, 'message');
+  await req(u1, 'message', { channel: 'general', text: 'обоим' });
+  assert.equal((await got).text, 'обоим');
+  step('шифрованный и обычный клиенты сидят на одном порту и видят друг друга');
+
+  const big = crypto.randomBytes(9 * 1024 * 1024);
+  assert.equal(await secure.openTunnel(addr6, 'мусор'), 0);
+  const wrong = await secure.openTunnel(addr6, 'sha256/' + 'A'.repeat(43) + '=');
+  await assert.rejects(httpReq('GET', `http://127.0.0.1:${wrong}/info`));
+  const tp = await secure.openTunnel(addr6, pr.fp);
+  assert.equal(await secure.openTunnel(addr6, pr.fp), tp);
+  await assert.rejects(httpReq('GET', `http://127.0.0.1:${wrong}/info`));
+  const tb = `http://127.0.0.1:${tp}`;
+  const up6 = JSON.parse((await httpReq('POST', `${tb}/upload`, { headers: { 'X-LC-Token': js.me.token, 'X-LC-Name': 'a.bin', 'Content-Length': big.length }, body: big })).body);
+  assert.ok((await httpReq('GET', `${tb}/files/${up6.id}?t=${js.me.token}`)).body.equals(big));
+  secure.closeTunnel();
+  await assert.rejects(httpReq('GET', `${tb}/info`));
+  step('файл 9 МБ туда и обратно через шифрованный туннель; при чужом отпечатке туннель не пропускает ничего');
+
+  // слушаем провод: обычное подключение читается, шифрованное — нет
+  const netm = require('net');
+  const spy = (scheme) => new Promise(resolve => {
+    const seen = [];
+    const px = netm.createServer(c => { const up = netm.connect(srv6.port, '127.0.0.1'); c.on('data', d => seen.push(d)); c.pipe(up).pipe(c); c.on('error', () => {}); up.on('error', () => {}); });
+    px.listen(0, '127.0.0.1', async () => {
+      const s = io(`${scheme}://127.0.0.1:${px.address().port}`, { transports: ['websocket'], reconnection: false, forceNew: true, rejectUnauthorized: false, perMessageDeflate: false });
+      await once(s, 'connect');
+      await req(s, 'join', { username: 'x', clientId: 'spy', password: 'pw', color: '#abcdef' });
+      s.close(); px.close(); await wait(50); resolve(Buffer.concat(seen));
+    });
+  });
+  assert.ok(!(await spy('https')).includes('GET /socket.io'));
+  assert.ok((await spy('http')).includes('GET /socket.io'));
+  step('в шифрованном подключении на проводе не видно открытого текста');
+
+  // молчащее и мусорное подключения не роняют сервер; сертификат переживает перезапуск
+  const mute = netm.connect(srv6.port, '127.0.0.1'); mute.on('error', () => {});
+  const junk = netm.connect(srv6.port, '127.0.0.1'); junk.on('error', () => {}); junk.write(Buffer.from([0x16, 3, 1, 0, 5, 1, 2, 3, 4, 5]));
+  await wait(150);
+  assert.ok((await secure.probe(addr6)).ok);
+  [u1, u2, sec].forEach(s => s.close());
+  const t6 = Date.now(); await srv6.close(); assert.ok(Date.now() - t6 < 2000);
+  const srv7 = await createServer({ port: 0, dataDir: path.join(tmp, 'd7'), tlsDir, log: () => {} });
+  assert.equal((await secure.probe(`127.0.0.1:${srv7.port}`)).fp, pr.fp);
+  const deadPort = srv7.port; await srv7.close();
+  assert.deepEqual(await secure.probe(`127.0.0.1:${deadPort}`), { ok: false, error: 'unreachable' });
+  const old = http.createServer((q, r) => r.end('{}')); await new Promise(r => old.listen(0, '127.0.0.1', r));
+  assert.deepEqual(await secure.probe(`127.0.0.1:${old.address().port}`), { ok: false, error: 'plain' });
+  old.close();
+  step('сертификат постоянный; старый сервер без шифрования и выключенный сервер различаются');
+  }
+
+  // ---------- окна для демонстрации экрана ----------
+  // Electron вернул экран, одно окно и служебное окно NVIDIA; игра свёрнута, браузер не успел ответить
+  const shareList = windows.merge([
+    { id: 'window:10:0', name: 'Radmin VPN', isScreen: false },
+    { id: 'window:11:0', name: 'NVIDIA GeForce Overlay', isScreen: false },
+    { id: 'screen:0:0', name: 'Экран', isScreen: true },
+    { id: 'window:12:1', name: 'LocalCord', isScreen: false },
+  ], [
+    { hwnd: 20, name: 'Игра', pid: 1, minimized: true },
+    { hwnd: 11, name: 'NVIDIA GeForce Overlay', pid: 2, minimized: false },
+    { hwnd: 21, name: 'Браузер', pid: 3, minimized: false },
+    { hwnd: 10, name: 'Radmin VPN', pid: 4, minimized: false },
+  ]);
+  assert.deepEqual(shareList.map(s => s.id), ['screen:0:0', 'window:21:0', 'window:10:0', 'window:20:0']);
+  assert.equal(shareList[3].minimized, true);
+  step('пропущенные Electron окна попадают в список, служебные — нет');
+
+  const fakeWin = (o = {}) => { const s = { min: true, restored: 0, ...o }; return {
+    s, exists: () => !s.gone, isMinimized: () => s.min, restore: () => { s.restored++; if (!s.stuck) setTimeout(() => { s.min = false; }, 60); } }; };
+  const wMin = fakeWin(), wOpen = fakeWin({ min: false });
+  assert.equal(await windows.prepare('window:5:0', { be: wMin }), true); assert.equal(wMin.s.restored, 1);
+  assert.equal(await windows.prepare('window:5:0', { be: wOpen }), true); assert.equal(wOpen.s.restored, 0);
+  assert.equal(await windows.prepare('window:5:0', { be: fakeWin({ stuck: true }), timeout: 150 }), false);
+  assert.equal(await windows.prepare('window:5:0', { be: fakeWin({ gone: true }) }), false);
+  assert.equal(await windows.prepare('screen:0:0', { be: wMin }), null);
+  step('свёрнутое окно разворачивается перед показом, закрытое — не показывается');
 
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(`\nВсе проверки пройдены: ${passed}`);

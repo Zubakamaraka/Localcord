@@ -31,7 +31,7 @@ messages and files are stored on the host's computer, and voice and video go dir
 - **one .exe** — the host and the friends install the same app; the role is chosen in the interface
 - **your profile is remembered**: name, color and photo are entered once
 - **server auto-discovery** on the network — typing an address is optional
-- **text channels** with history that survives restarts
+- **text channels** with history that survives restarts, message replies and reactions
 - **files and images** by drag and drop, pasting (Ctrl+V) or the “+” button; large files are streamed, with no memory limits
 - **voice channels**: noise and echo suppression, a “who is speaking” indicator, per-person volume, a “how do I sound” microphone test
 - **screen sharing** up to 4K · 60 fps, with stereo computer audio, watched on demand via “Watch”
@@ -252,7 +252,7 @@ Any of these:
 | What | How it is protected |
 | --- | --- |
 | Voice and streams | go directly between participants and are always encrypted (DTLS-SRTP, the WebRTC standard) |
-| Chat and files | stored only on the host's computer; over Radmin VPN the traffic is additionally encrypted by the VPN itself |
+| Chat and files | stored only on the host's computer; encrypted (TLS) between computers running version 2.4 or newer |
 | Joining a server | an optional password; the comparison is protected against timing attacks |
 | File access | only with the member's personal key issued on join |
 | Channel management | the host only |
@@ -262,8 +262,11 @@ Any of these:
 
 Limitations worth knowing:
 
-- On a **plain local network without a VPN** (for example shared Wi-Fi) chat text and files travel
-  unencrypted. Voice and video are always encrypted. To talk over the internet, use Radmin VPN.
+- Chat and files are encrypted when both the host and the friend run LocalCord 2.4 or newer on Windows: a lock is shown
+  in the title bar. **Phones and versions before 2.4** connect as before, unencrypted: on a plain local network their chat
+  text and files can be intercepted. Voice and video are always encrypted. To talk over the internet, use Radmin VPN.
+- The server key is remembered on the first connection. If it changes, LocalCord warns you. This does not protect
+  against a fake server on the very first connection.
 - The server is reachable from **all networks** the host's computer is connected to. On a public network
   (a café, a dormitory) set a password or do not start the server.
 - An update is installed only after you confirm it — accept updates only from a host you trust.
@@ -349,10 +352,11 @@ Building the APK locally: Android Studio → `npm run android:sync` → `npm run
 - [x] English language
 - [x] Updates from GitHub and version rollback
 - [x] Name color and animation, cursor in window sharing, stream audio without friends' voices
+- [x] Replies and reactions
+- [x] Encryption of chat and files between computers (TLS)
 - [ ] Screen sharing from a phone
 - [ ] Message notifications on Android
-- [ ] Encryption of chat and files on a plain local network (TLS)
-- [ ] Replies and reactions
+- [ ] Encryption of chat and files on Android
 - [ ] Webcam in voice channels
 
 ---

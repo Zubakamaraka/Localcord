@@ -172,4 +172,4 @@ function compose(onBlack, onWhite) {
   return out;
 }
 
-module.exports = { poll, shape, compose, load };
+module.exports = { poll, shape, compose, load, fn };

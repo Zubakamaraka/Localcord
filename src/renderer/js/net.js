@@ -19,13 +19,29 @@ const Net = {
     return mine.includes(m[1]) ? st : null;
   },
 
+  /**
+   * Выбрать способ связи. Серверы 2.4+ шифруют чат и файлы (TLS); старые версии, телефоны и браузер — без шифрования.
+   * Отпечаток сертификата запоминается при первом входе. Если он сменился или шифрование пропало,
+   * сначала спрашиваем пользователя (accept — он уже согласился).
+   */
+  async negotiate(address, accept) {
+    if (!App.api.tls) return { ok: true, fp: null };
+    const p = await App.api.tls.probe(address);
+    if (!p.ok && p.error !== 'plain') return { ok: false, error: 'unreachable' };
+    const known = (App.settings.servers || []).filter(s => s.fp && (s.address === address || (p.id && s.id === p.id)));
+    if (!accept && !p.ok && known.length) return { ok: false, error: 'cert-lost' };
+    if (!accept && p.ok && known.some(s => s.fp !== p.fp)) return { ok: false, error: 'cert-changed' };
+    if (!p.ok) return { ok: true, fp: null };
+    const port = await App.api.tls.open(address, p.fp);
+    return port ? { ok: true, fp: p.fp, base: `http://127.0.0.1:${port}` } : { ok: false, error: 'unreachable' };
+  },
+
   /** Подключиться. Возвращает { ok } или { ok:false, error } */
-  async connect(address, password = '') {
+  async connect(address, password = '', { accept = false } = {}) {
     this.disconnect({ keepScreen: true });
     address = normalizeAddress(address);
-    const base = `http://${address}`;
     App.address = address;
-    App.base = base;
+    App.fp = null;
     App.own = false;
     this.password = password;
     this.joinedOnce = false;
@@ -33,6 +49,15 @@ const Net = {
     let own = null;
     try { own = this.ownInfo(address, await App.api.host.status()); } catch { /* нет встроенного сервера */ }
     if (seq !== this.seq) return { ok: false, error: 'cancelled' }; // пока спрашивали статус, подключение отменили или начали другое
+
+    // со своим сервером общаемся внутри компьютера — шифровать нечего
+    const link = own ? { ok: true, fp: null } : await this.negotiate(address, accept);
+    if (seq !== this.seq) return { ok: false, error: 'cancelled' };
+    if (!link.ok) return link;
+    const base = link.base || `http://${address}`;
+    App.base = base;
+    App.fp = link.fp;
+    let fails = 0;
 
     return new Promise(resolve => {
       let settled = false;
@@ -49,7 +74,14 @@ const Net = {
       App.socket = socket;
 
       socket.on('connect_error', () => {
-        if (!this.joinedOnce) { this.disconnect({ keepScreen: true }); done({ ok: false, error: 'unreachable' }); }
+        if (!this.joinedOnce) { this.disconnect({ keepScreen: true }); done({ ok: false, error: 'unreachable' }); return; }
+        // хост мог вернуться с другим ключом или на старой версии: само такое не пройдёт — входим заново, с вопросом
+        if (link.fp && ++fails % 3 === 0) {
+          App.api.tls.probe(address).then(p => {
+            if (App.socket !== socket || socket.connected) return;
+            if (p.ok ? p.fp !== link.fp : p.error === 'plain') Flow.connectTo(address, this.password);
+          });
+        }
       });
 
       socket.on('connect', async () => {
@@ -99,7 +131,7 @@ const Net = {
     // запоминаем сервер (свой собственный в список «чужих» не попадает)
     const own = App.own;
     const servers = (App.settings.servers || []).filter(s => s.address !== App.address && !(res.server.id && s.id === res.server.id));
-    if (!own) servers.unshift({ address: App.address, id: res.server.id || null, name: res.server.name, password: this.password, lastUsed: Date.now() });
+    if (!own) servers.unshift({ address: App.address, id: res.server.id || null, name: res.server.name, password: this.password, fp: App.fp, lastUsed: Date.now() });
     await App.saveSettings({ servers: servers.slice(0, 12), lastServer: own ? App.settings.lastServer : App.address, mode: own ? 'host' : 'client' });
 
     UI.showApp();
@@ -147,6 +179,7 @@ const Net = {
     socket.on('voice-user-left', d => Voice.onUserLeft(d));
     socket.on('signal', d => Voice.onSignal(d));
     socket.on('stream-started', d => Voice.onStreamStarted(d));
+    socket.on('reaction', d => Chat.onReaction(d || {}));
     socket.on('stream-stopped', d => Voice.onStreamStopped(d));
     socket.on('stream-cursor', d => Viewer.onCursor(d || {}));
   },
@@ -173,6 +206,8 @@ const Net = {
       s.io.removeAllListeners?.();
       s.disconnect();
     }
+    if (App.fp && App.api.tls) App.api.tls.close();
+    App.fp = null;
     App.connected = false;
     this.joinedOnce = false;
     this.seq++;

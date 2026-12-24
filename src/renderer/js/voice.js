@@ -902,14 +902,19 @@ const Voice = {
 
     if (App.api.browser) return this.startShare({ id: null, quality, audio: shareAudio });
 
-    const sources = await App.api.screen.sources();
-    const screens = sources.filter(s => s.isScreen);
-    const windows = sources.filter(s => !s.isScreen);
+    let screens = [], windows = [];
+    const load = async () => {
+      const sources = await App.api.screen.sources();
+      screens = sources.filter(s => s.isScreen);
+      windows = sources.filter(s => !s.isScreen);
+    };
+    await load();
     let tab = 'screens';
     let selected = screens[0]?.id || windows[0]?.id || null;
 
     const body = h(`<div style="display:flex;flex-direction:column;gap:16px">
-      <div class="tabs"><button data-t="screens">${t('Экраны ({n})', { n: screens.length })}</button><button data-t="windows">${t('Окна приложений ({n})', { n: windows.length })}</button></div>
+      <div class="src-head"><div class="tabs"><button data-t="screens"></button><button data-t="windows"></button></div>
+        <button class="icon-btn" id="q-refresh" title="${t('Обновить список')}">${icon('refresh', 18)}</button></div>
       <div class="src-grid"></div>
       <div class="field"><label>${t('Качество трансляции')}</label><div class="seg" id="q-seg"></div>
         <span class="hint" id="q-hint"></span></div>
@@ -920,15 +925,20 @@ const Voice = {
     </div>`);
     const grid = body.querySelector('.src-grid');
     const renderGrid = () => {
-      $$('.tabs button', body).forEach(b => b.classList.toggle('on', b.dataset.t === tab));
+      $$('.tabs button', body).forEach(b => {
+        b.classList.toggle('on', b.dataset.t === tab);
+        b.textContent = b.dataset.t === 'screens' ? t('Экраны ({n})', { n: screens.length }) : t('Окна приложений ({n})', { n: windows.length });
+      });
       const cursorRow = body.querySelector('#q-cursor-row');
       if (cursorRow) cursorRow.classList.toggle('hidden', !String(selected || '').startsWith('window:'));
       const list = tab === 'screens' ? screens : windows;
       grid.innerHTML = list.length ? '' : `<div class="empty-note" style="grid-column:1/-1">${t('Нет доступных источников')}</div>`;
       for (const s of list) {
         const el = h(`<button class="src ${s.id === selected ? 'on' : ''}"><div class="src-th"></div><div class="src-name">${s.icon ? `<img src="${esc(s.icon)}">` : icon(s.isScreen ? 'screen' : 'popout', 16)}<span></span></div></button>`);
-        if (s.thumbnail) el.querySelector('.src-th').style.backgroundImage = `url("${s.thumbnail}")`;
-        el.querySelector('span').textContent = s.isScreen ? (screens.length > 1 ? s.name : t('Весь экран')) : s.name;
+        const th = el.querySelector('.src-th');
+        if (s.thumbnail) th.style.backgroundImage = `url("${s.thumbnail}")`;
+        else if (!s.isScreen) th.textContent = s.minimized ? t('Свёрнуто — развернётся при запуске') : t('Нет предпросмотра');
+        el.querySelector('.src-name span').textContent = s.isScreen ? (screens.length > 1 ? s.name : t('Весь экран')) : s.name;
         el.onclick = () => { selected = s.id; renderGrid(); };
         el.ondblclick = () => { selected = s.id; go(); };
         grid.appendChild(el);
@@ -950,12 +960,27 @@ const Voice = {
     renderGrid();
     renderSeg();
 
+    // Список обновляется кнопкой и сам — когда пользователь вернулся в LocalCord (например, запустив игру)
+    const refreshBtn = body.querySelector('#q-refresh');
+    const refresh = async () => {
+      if (refreshBtn.disabled) return;
+      refreshBtn.disabled = true;
+      try { await load(); } catch { /* останется прежний список */ }
+      refreshBtn.disabled = false;
+      if (![...screens, ...windows].some(s => s.id === selected)) selected = screens[0]?.id || windows[0]?.id || null;
+      renderGrid();
+    };
+    refreshBtn.onclick = refresh;
+    const onFocus = () => { if (body.isConnected) refresh(); else window.removeEventListener('focus', onFocus); };
+    window.addEventListener('focus', onFocus);
+
     let m;
     const go = () => {
       if (!selected) return;
       m && m.close();
       App.saveSettings({ voice: { quality, shareAudio, shareCursor } });
-      this.startShare({ id: selected, quality, audio: shareAudio, cursor: shareCursor });
+      const name = [...screens, ...windows].find(s => s.id === selected)?.name;
+      this.startShare({ id: selected, name, quality, audio: shareAudio, cursor: shareCursor });
     };
     m = modal({
       title: t('Демонстрация экрана'),
@@ -1001,10 +1026,10 @@ const Voice = {
     return st.restrictOwnAudio === true || st.deviceId === 'loopbackWithoutChrome';
   },
 
-  async startShare({ id, quality, audio, cursor = true }) {
+  async startShare({ id, name, quality, audio, cursor = true }) {
     const q = QUALITY[quality] || QUALITY['1080p30'];
     const capture = async mode => {
-      if (id) await App.api.screen.select({ id, audio: mode !== 'none' });
+      if (id) await App.api.screen.select({ id, name, audio: mode !== 'none' });
       return navigator.mediaDevices.getDisplayMedia({
         video: { width: { max: q.w }, height: { max: q.h }, frameRate: { ideal: q.fps, max: q.fps } },
         audio: this.shareAudioConstraints(mode),
@@ -1027,7 +1052,9 @@ const Voice = {
         }
       }
     } catch (e) {
-      if (e && e.name !== 'NotAllowedError') toast(t('Не удалось начать трансляцию: {error}', { error: e.message || e }), { type: 'err' });
+      // Источник уже выбран в нашем окне, так что отказ — это не отмена: окно закрылось или не развернулось
+      if (id && e && (e.name === 'NotAllowedError' || e.name === 'AbortError')) toast(t('Не удалось показать это окно. Разверните его и попробуйте ещё раз.'), { type: 'err' });
+      else if (e && e.name !== 'NotAllowedError') toast(t('Не удалось начать трансляцию: {error}', { error: e.message || e }), { type: 'err' });
       return;
     }
     if (!this.channel) { stream.getTracks().forEach(tr => tr.stop()); return; }

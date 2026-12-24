@@ -31,7 +31,7 @@ const browserApi = (() => {
       set: async (patch) => { const v = merge(merge(defaults, read()), patch); localStorage.setItem(KEY, JSON.stringify(v)); return v; },
     },
     app: {
-      info: async () => ({ version: '2.3.0', platform: 'browser', packaged: false }),
+      info: async () => ({ version: '2.4.0', platform: 'browser', packaged: false }),
       setLoginItem: async () => false, uninstall: unsupported,
       openExternal: url => window.open(url, '_blank', 'noopener'),
       showItem: noop, quit: noop,
@@ -75,7 +75,8 @@ const App = {
   // подключение
   socket: null,
   address: null,      // 'ip:port'
-  base: null,         // 'http://ip:port'
+  base: null,         // 'http://ip:port' или вход в шифрованный туннель 'http://127.0.0.1:порт'
+  fp: null,           // отпечаток сертификата сервера; null — связь без шифрования
   server: null,       // информация о сервере
   me: null,           // { id, clientId, username, color, isHost, token }
   connected: false,

@@ -37,6 +37,7 @@ async function launch(name, settings, { fakeMedia = true } = {}) {
   const page = await app.firstWindow();
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
+  await page.waitForLoadState('load'); // иначе проверки могут начаться раньше, чем загрузятся скрипты страницы
   return { app, page, errors };
 }
 

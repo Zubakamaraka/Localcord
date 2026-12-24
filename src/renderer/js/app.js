@@ -122,7 +122,7 @@ const UI = {
   setTitle() {
     const el = $('#tb-center');
     if (App.connected && App.server) {
-      el.innerHTML = `<span class="dot"></span>${esc(App.server.name)} <span style="opacity:.6">· ${esc(App.own ? t('ваш сервер') : App.address)}</span>`;
+      el.innerHTML = `<span class="dot"></span>${esc(App.server.name)} <span style="opacity:.6">· ${esc(App.own ? t('ваш сервер') : App.address)}${App.own || App.fp ? '' : ` · ${t('без шифрования')}`}</span>${App.fp ? ` <span class="tb-lock" title="${t('Чат и файлы шифруются')}">${icon('lock', 12)}</span>` : ''}`;
     } else if (App.address && Net.joinedOnce) {
       el.innerHTML = `<span class="dot wait"></span>${t('Переподключение к {address}…', { address: esc(App.own ? t('своему серверу') : App.address) })}`;
     } else {

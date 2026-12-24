@@ -310,10 +310,10 @@ const Screens = {
 const Flow = {
   attempt: 0,
 
-  async connectTo(address, password = '', { silent = false, label = null } = {}) {
+  async connectTo(address, password = '', { silent = false, label = null, accept = false } = {}) {
     const my = ++this.attempt;
     Screens.connecting(label || address, () => { this.attempt++; Net.disconnect(); Screens.connect({ address: Net.isLocal(address) ? '' : address }); });
-    const res = await Net.connect(address, password);
+    const res = await Net.connect(address, password, { accept });
     if (my !== this.attempt) return res;
     if (res.ok) {
       Screens.hide();
@@ -321,6 +321,15 @@ const Flow = {
       return res;
     }
     if (silent && res.error === 'unreachable') return res;
+    if (res.error === 'cert-changed' || res.error === 'cert-lost') {
+      const yes = res.error === 'cert-changed'
+        ? await confirmDialog(t('Ключ сервера изменился'), t('По адресу {address} отвечает сервер с другим ключом шифрования. Так бывает, если хост переустановил Windows или этот адрес теперь у другого компьютера. Если сомневаетесь — сначала спросите хоста.', { address }), { ok: t('Всё равно подключиться'), danger: true })
+        : await confirmDialog(t('Связь будет без шифрования'), t('Раньше чат и файлы с этим сервером шифровались, а сейчас он этого не умеет. Так бывает, если хост вернулся на версию LocalCord до 2.4.'), { ok: t('Всё равно подключиться'), danger: true });
+      if (my !== this.attempt) return res;
+      if (yes) return this.connectTo(address, password, { silent, label, accept: true });
+      Screens.connect({ address, password });
+      return res;
+    }
     if (Net.isLocal(address)) Screens.host({ error: res.error });
     else Screens.connect({ error: res.error, address, password: res.error === 'bad-password' ? '' : password });
     return res;

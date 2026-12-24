@@ -5,14 +5,21 @@ const GROUP_GAP = 7 * 60 * 1000;
 const CACHE_MAX = 500;
 const CACHE_TRIM_TO = 300;
 const THUMB_MIN_BYTES = 300 * 1024;
+const REACTIONS = ['👍', '👎', '❤️', '😂', '😮', '😢', '😡', '🔥', '🎉', '👏', '🙏', '💯', '👀', '🤔', '🤝', '😎', '🥰', '😱', '💀', '🤡', '💩', '🎮', '✅', '❌'];
 
 const Chat = {
   cache: new Map(),      // channelId -> { messages, hasMore, loaded, loading }
   pending: [],           // прикреплённые, ещё не отправленные файлы
   lastTypingSent: 0,
+  reply: null,           // сообщение, на которое отвечаем
   stickToBottom: true,
 
   resetCache() { this.cache.clear(); },
+
+  /** Умеет ли сервер ответы и реакции (до 2.4 — нет, тогда кнопок не показываем) */
+  can(feature) { return !!App.server?.features?.includes(feature); },
+
+  me() { return App.settings.profile.clientId; },
 
   entry(ch) {
     let e = this.cache.get(ch);
@@ -26,6 +33,7 @@ const Chat = {
     if (!ch) return;
     $('#message-input').placeholder = t('Написать в #{name}', { name: ch.name });
     this.renderTyping();
+    if (this.reply && this.reply.channel !== chId) this.setReply(null);
     const e = this.entry(chId);
     if (!e.loaded || force) {
       e.messages = [];
@@ -80,7 +88,7 @@ const Chat = {
   },
 
   isHead(m, prev) {
-    return !prev || prev.author.clientId !== m.author.clientId || m.ts - prev.ts > GROUP_GAP || !sameDay(m.ts, prev.ts);
+    return !prev || !!m.reply || prev.author.clientId !== m.author.clientId || m.ts - prev.ts > GROUP_GAP || !sameDay(m.ts, prev.ts);
   },
 
   renderMessage(m, prev, parent) {
@@ -88,17 +96,101 @@ const Chat = {
     const head = this.isHead(m, prev);
     const p = App.profileOf(m.author.clientId, m.author);
     const canDelete = m.author.clientId === App.settings.profile.clientId || App.me?.isHost;
-    const el = h(`<div class="msg ${head ? 'head' : ''}" data-id="${esc(m.id)}">
+    const el = h(`<div class="msg ${head ? 'head' : ''} ${this.isReplyToMe(m) ? 'to-me' : ''}" data-id="${esc(m.id)}">
+      ${m.reply ? this.replyHtml(m.reply) : ''}
       ${head
         ? `<div class="m-av">${avatarHtml(p, 40)}</div><div class="m-head"><span class="m-name"></span><span class="m-time">${esc(fmtStamp(m.ts))}</span></div>`
         : `<span class="m-stamp">${fmtTime(m.ts)}</span>`}
       ${m.text ? `<div class="m-text">${linkify(m.text)}</div>` : ''}
       ${m.attachments && m.attachments.length ? `<div class="atts">${m.attachments.map(a => this.attachmentHtml(a)).join('')}</div>` : ''}
-      ${canDelete ? `<div class="m-actions"><button data-del title="${t('Удалить сообщение')}">${icon('trash', 18)}</button></div>` : ''}
+      ${this.reactionsHtml(m)}
+      <div class="m-actions">
+        ${this.can('reactions') ? `<button data-react-add title="${t('Добавить реакцию')}">${icon('smile', 18)}</button>` : ''}
+        ${this.can('replies') ? `<button data-reply title="${t('Ответить')}">${icon('reply', 18)}</button>` : ''}
+        ${canDelete ? `<button data-del title="${t('Удалить сообщение')}">${icon('trash', 18)}</button>` : ''}
+      </div>
     </div>`);
     if (head) { const n = el.querySelector('.m-name'); n.textContent = p.username; applyName(n, p); }
     parent.appendChild(el);
     return el;
+  },
+
+  // ---------- ответы ----------
+  isReplyToMe(m) { return m.reply?.author?.clientId === this.me() && m.author.clientId !== this.me(); },
+
+  replyHtml(r) {
+    if (r.deleted) return `<div class="m-reply gone">${icon('reply', 14)}<span class="r-text">${t('Сообщение удалено')}</span></div>`;
+    const p = App.profileOf(r.author.clientId, r.author);
+    return `<button class="m-reply" data-jump="${esc(r.id)}" title="${t('Перейти к сообщению')}">${icon('reply', 14)}<b>${esc(p.username)}</b><span class="r-text">${esc(this.preview(r))}</span></button>`;
+  },
+
+  /** Сообщение одной строкой: текст или имя файла */
+  preview(m) {
+    const file = m.file || m.attachments?.[0]?.name;
+    return (m.text || '').replace(/\s+/g, ' ').trim().slice(0, 160) || (file ? t('Файл: {name}', { name: file }) : '');
+  },
+
+  setReply(m) {
+    this.reply = m;
+    const bar = $('#reply-bar');
+    bar.classList.toggle('hidden', !m);
+    if (!m) { bar.innerHTML = ''; return; }
+    const p = App.profileOf(m.author.clientId, m.author);
+    bar.innerHTML = `${icon('reply', 16)}<span class="r-text">${t('Ответ для <b>{name}</b>', { name: esc(p.username) })}: ${esc(this.preview(m))}</span><button class="icon-btn" title="${t('Не отвечать (Esc)')}">${icon('x', 16)}</button>`;
+    bar.querySelector('button').onclick = () => this.setReply(null);
+    $('#message-input').focus();
+  },
+
+  /** Прокрутить к сообщению, при необходимости подгружая историю */
+  async jumpTo(id) {
+    const ch = App.currentChannel;
+    const find = () => document.querySelector(`#messages .msg[data-id="${CSS.escape(id)}"]`);
+    for (let i = 0; i < 40 && !find() && this.entry(ch).hasMore; i++) {
+      if (this.entry(ch).loading) await new Promise(r => setTimeout(r, 100));
+      else await this.loadOlder(ch);
+      if (ch !== App.currentChannel || !App.connected) return;
+    }
+    const el = find();
+    if (!el) { toast(t('Это сообщение уже не найти — оно слишком старое')); return; }
+    el.scrollIntoView({ block: 'center' });
+    el.classList.remove('flash');
+    void el.offsetWidth; // перезапустить подсветку при повторном переходе
+    el.classList.add('flash');
+  },
+
+  // ---------- реакции ----------
+  reactionsHtml(m) {
+    if (!m.reactions || !m.reactions.length) return '';
+    return `<div class="reacts">${m.reactions.map(r => {
+      const names = r.u.slice(0, 12).map(id => App.profileOf(id).username).join(', ') + (r.u.length > 12 ? '…' : '');
+      return `<button class="react ${r.u.includes(this.me()) ? 'mine' : ''}" data-react="${esc(r.e)}" title="${esc(names)}">${esc(r.e)}<span>${r.u.length}</span></button>`;
+    }).join('')}</div>`;
+  },
+
+  async react(m, emoji) {
+    const cur = m.reactions?.find(r => r.e === emoji);
+    const r = await Net.request('reaction', { channel: m.channel, id: m.id, emoji, on: !cur?.u.includes(this.me()) });
+    if (!r.ok) toast(r.error === 'rate' ? t('Слишком часто — подождите пару секунд') : r.error === 'too-many' ? t('На этом сообщении уже слишком много разных реакций') : t('Не удалось поставить реакцию'), { type: 'err' });
+  },
+
+  pickReaction(x, y, m) {
+    const el = h(`<div class="react-grid">${REACTIONS.map(e => `<button data-e="${e}">${e}</button>`).join('')}</div>`);
+    el.onclick = ev => { const b = ev.target.closest('[data-e]'); if (b) { hideCtx(); this.react(m, b.dataset.e); } };
+    ctxMenu(x, y, [{ type: 'custom', el }]);
+  },
+
+  onReaction({ channel, id, reactions }) {
+    const m = this.cache.get(channel)?.messages.find(x => x.id === id);
+    if (!m) return;
+    m.reactions = reactions;
+    if (channel !== App.currentChannel) return;
+    const el = document.querySelector(`#messages .msg[data-id="${CSS.escape(id)}"]`);
+    if (!el) return;
+    const atBottom = this.nearBottom();
+    el.querySelector('.reacts')?.remove();
+    const html = this.reactionsHtml(m);
+    if (html) el.insertBefore(h(html), el.querySelector('.m-actions'));
+    if (atBottom) this.scrollToBottom();
   },
 
   attachmentHtml(a) {
@@ -196,7 +288,7 @@ const Chat = {
           const p = App.profileOf(m.author.clientId, m.author);
           const body = m.text ? m.text.slice(0, 140) : t('Файл: {name}', { name: m.attachments?.[0]?.name || '' });
           try {
-            const n = new Notification(`${p.username} · #${ch ? ch.name : ''}`, { body, silent: true, icon: p.avatar || undefined });
+            const n = new Notification(`${p.username}${this.isReplyToMe(m) ? ` · ${t('ответ вам')}` : ''} · #${ch ? ch.name : ''}`, { body, silent: true, icon: p.avatar || undefined });
             n.onclick = () => { App.api.window.show(); UI.selectChannel(m.channel); };
           } catch { /* ignore */ }
         }
@@ -206,10 +298,13 @@ const Chat = {
 
   onDeleted({ channel, id }) {
     const e = this.cache.get(channel);
+    if (this.reply?.id === id) this.setReply(null);
     if (!e) return;
     const i = e.messages.findIndex(m => m.id === id);
-    if (i < 0) return;
-    e.messages.splice(i, 1);
+    const quotes = e.messages.filter(m => m.reply?.id === id);
+    quotes.forEach(m => { m.reply = { id, deleted: true }; });
+    if (i >= 0) e.messages.splice(i, 1);
+    else if (!quotes.length) return;
     if (channel === App.currentChannel && UI.view === 'chat') {
       const sc = $('#messages-scroller');
       const top = sc.scrollTop, atBottom = this.nearBottom();
@@ -245,19 +340,21 @@ const Chat = {
     if (!App.connected) { toast(t('Нет связи с сервером'), { type: 'err' }); return; }
     const channel = App.currentChannel;
     const files = this.pending.splice(0);
+    const reply = this.reply;
+    this.setReply(null);
     this.renderPending();
     input.value = '';
     this.autosize();
 
     if (!files.length) {
-      const r = await Net.request('message', { channel, text });
-      if (!r.ok) { input.value = text; toast(r.error === 'rate' ? t('Слишком часто — подождите пару секунд') : t('Сообщение не отправлено'), { type: 'err' }); }
+      const r = await Net.request('message', { channel, text, replyTo: reply?.id });
+      if (!r.ok) { input.value = text; if (reply && channel === App.currentChannel) this.setReply(reply); toast(r.error === 'rate' ? t('Слишком часто — подождите пару секунд') : t('Сообщение не отправлено'), { type: 'err' }); }
       return;
     }
-    await this.sendWithFiles(channel, text, files);
+    await this.sendWithFiles(channel, text, files, reply?.id);
   },
 
-  async sendWithFiles(channel, text, files) {
+  async sendWithFiles(channel, text, files, replyTo) {
     const el = h(`<div class="msg head pending">
       <div class="m-av">${avatarHtml(App.settings.profile, 40)}</div>
       <div class="m-head"><span ${nameAttr(App.settings.profile, 'm-name')}></span><span class="m-time">${t('отправка…')}</span></div>
@@ -314,7 +411,7 @@ const Chat = {
       }
     }
     if (!uploaded.length && !text.trim()) { el.remove(); return; }
-    const r = await Net.request('message', { channel, text, attachments: uploaded });
+    const r = await Net.request('message', { channel, text, attachments: uploaded, replyTo });
     el.remove();
     if (!r.ok) toast(t('Сообщение не отправлено'), { type: 'err' });
   },
@@ -437,6 +534,7 @@ const Chat = {
     input.addEventListener('keydown', e => {
       // на телефоне Enter — новая строка, отправка — кнопкой
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !App.api.mobile) { e.preventDefault(); this.send(); }
+      if (e.key === 'Escape' && this.reply) { e.stopPropagation(); this.setReply(null); }
     });
     input.addEventListener('paste', e => {
       const files = [...(e.clipboardData?.files || [])];
@@ -456,6 +554,17 @@ const Chat = {
       if (img) { this.lightbox(img.dataset.full, img.dataset.name, img.dataset.id); return; }
       const dl = e.target.closest('[data-dl]');
       if (dl) { App.api.app.download(App.fileUrl(dl.dataset.dl, true)); return; }
+      const jump = e.target.closest('[data-jump]');
+      if (jump) { this.jumpTo(jump.dataset.jump); return; }
+      const act = e.target.closest('[data-react], [data-react-add], [data-reply]');
+      if (act) {
+        const m = this.entry(App.currentChannel).messages.find(x => x.id === act.closest('.msg').dataset.id);
+        if (!m) return;
+        if (act.dataset.react) { if (this.can('reactions')) this.react(m, act.dataset.react); }
+        else if ('reply' in act.dataset) this.setReply(m);
+        else { const r = act.getBoundingClientRect(); this.pickReaction(r.right - 250, r.bottom + 4, m); }
+        return;
+      }
       const del = e.target.closest('[data-del]');
       if (del) {
         const id = del.closest('.msg').dataset.id;
@@ -472,7 +581,10 @@ const Chat = {
       const m = this.entry(App.currentChannel).messages.find(x => x.id === el.dataset.id);
       if (!m) return;
       const mine = m.author.clientId === App.settings.profile.clientId || App.me?.isHost;
-      ctxMenu(e.clientX, e.clientY, [
+      const x = e.clientX, y = e.clientY;
+      ctxMenu(x, y, [
+        this.can('replies') ? { label: t('Ответить'), icon: 'reply', onClick: () => this.setReply(m) } : null,
+        this.can('reactions') ? { label: t('Добавить реакцию'), icon: 'smile', onClick: () => this.pickReaction(x, y, m) } : null,
         m.text ? { label: t('Копировать текст'), icon: 'copy', onClick: () => copyText(m.text) } : null,
         ...(m.attachments || []).map(a => ({ label: t('Скачать «{name}»', { name: a.name.length > 28 ? a.name.slice(0, 26) + '…' : a.name }), icon: 'download', onClick: () => App.api.app.download(App.fileUrl(a.id, true)) })),
         mine ? { type: 'sep' } : null,

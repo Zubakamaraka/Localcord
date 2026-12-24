@@ -32,6 +32,8 @@ const store = require('./store');
 const { t, lang } = require('./i18n');
 const updater = require('./updater');
 const cursor = require('./cursor');
+const windows = require('./windows');
+const secure = require('./secure');
 const { REPO } = updater; // репозиторий с выпусками: обновления и установщик для раздачи друзьям
 const { createServer } = require('../server/server');
 const { startResponder, discover, localAddresses } = require('../server/discovery');
@@ -163,9 +165,15 @@ function setupSession() {
     pendingShare = null;
     try {
       if (!sel) return callback({});
-      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
-      const src = sources.find(s => s.id === sel.id);
-      if (!src) return callback({});
+      // Окно Windows отдаём по номеру, не ища его в списке заново: занятая игра может в нём не появиться.
+      const ready = await windows.prepare(sel.id);
+      if (ready === false) return callback({});
+      let src = { id: sel.id, name: sel.name || 'window' };
+      if (ready === null) {
+        const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
+        src = sources.find(s => s.id === sel.id);
+        if (!src) return callback({});
+      }
       const res = { video: src };
       // Звук компьютера. Исключение звука самого LocalCord (голосов друзей) Electron включает сам,
       // если страница попросила restrictOwnAudio и Windows это умеет (Windows 11) — см. Voice.startShare.
@@ -305,6 +313,7 @@ async function startHost() {
       appVersion: app.getVersion(),
       installerPath: installerPath(),
       adminKey: ADMIN_KEY,
+      tlsDir: path.join(app.getPath('userData'), 'tls'), // не в server-data: ключ переживает удаление сервера
       lang: lang(),
     });
   } catch (e) {
@@ -492,17 +501,22 @@ function setupIpc() {
       thumbnailSize: { width: 400, height: 225 },
       fetchWindowIcons: true,
     });
-    return sources
-      .filter(s => s.name && !/^LocalCord$/.test(s.name))
-      .map(s => ({
-        id: s.id,
-        name: s.name,
-        isScreen: s.id.startsWith('screen:'),
-        thumbnail: s.thumbnail.isEmpty() ? null : s.thumbnail.toDataURL(),
-        icon: s.appIcon && !s.appIcon.isEmpty() ? s.appIcon.toDataURL() : null,
-      }));
+    const list = windows.merge(sources.map(s => ({
+      id: s.id,
+      name: s.name,
+      isScreen: s.id.startsWith('screen:'),
+      thumbnail: s.thumbnail.isEmpty() ? null : s.thumbnail.toDataURL(),
+      icon: s.appIcon && !s.appIcon.isEmpty() ? s.appIcon.toDataURL() : null,
+    })), windows.listNative());
+    // у окон, которых не было в списке Electron, значок берём из файла программы
+    await Promise.all(list.filter(s => s.pid).map(async s => {
+      const exe = windows.exePath(s.pid);
+      const img = exe ? await app.getFileIcon(exe, { size: 'normal' }).catch(() => null) : null;
+      if (img && !img.isEmpty()) s.icon = img.toDataURL();
+    }));
+    return list;
   });
-  ipcMain.handle('screen:select', (e, sel) => { pendingShare = sel && sel.id ? { id: sel.id, audio: !!sel.audio } : null; return true; });
+  ipcMain.handle('screen:select', (e, sel) => { pendingShare = sel && sel.id ? { id: sel.id, name: String(sel.name || ''), audio: !!sel.audio } : null; return true; });
   // курсор поверх трансляции окна (см. cursor.js)
   ipcMain.handle('cursor:start', (e, sourceId) => cursor.start(sourceId, (ch, data) => {
     if (!e.sender.isDestroyed()) e.sender.send(ch, data);
@@ -529,6 +543,9 @@ function setupIpc() {
     // свой сервер помечаем: в списке он показывается одной строкой «ваш сервер»
     return list.map(s => (hostSrv && s.id && s.id === hostSrv.id ? { ...s, own: true, address: `127.0.0.1:${hostSrv.port}` } : s));
   });
+  ipcMain.handle('tls:probe', (e, address) => secure.probe(address));
+  ipcMain.handle('tls:open', (e, address, fp) => secure.openTunnel(address, fp).catch(() => 0));
+  ipcMain.handle('tls:close', () => secure.closeTunnel());
   ipcMain.handle('firewall:status', () => firewallStatus());
   ipcMain.handle('firewall:allow', () => firewallAllow());
 

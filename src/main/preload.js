@@ -58,6 +58,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     addresses: () => ipcRenderer.invoke('net:addresses'),
     discover: () => ipcRenderer.invoke('net:discover'),
   },
+  tls: {
+    probe: (address) => ipcRenderer.invoke('tls:probe', address),
+    open: (address, fp) => ipcRenderer.invoke('tls:open', address, fp),
+    close: () => ipcRenderer.invoke('tls:close'),
+  },
   firewall: {
     status: () => ipcRenderer.invoke('firewall:status'),
     allow: () => ipcRenderer.invoke('firewall:allow'),
