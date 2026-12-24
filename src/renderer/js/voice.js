@@ -932,6 +932,7 @@ const Voice = {
       const cursorRow = body.querySelector('#q-cursor-row');
       if (cursorRow) cursorRow.classList.toggle('hidden', !String(selected || '').startsWith('window:'));
       const list = tab === 'screens' ? screens : windows;
+      const top = grid.scrollTop; // выбор и обновление не должны сбрасывать прокрутку
       grid.innerHTML = list.length ? '' : `<div class="empty-note" style="grid-column:1/-1">${t('Нет доступных источников')}</div>`;
       for (const s of list) {
         const el = h(`<button class="src ${s.id === selected ? 'on' : ''}"><div class="src-th"></div><div class="src-name">${s.icon ? `<img src="${esc(s.icon)}">` : icon(s.isScreen ? 'screen' : 'popout', 16)}<span></span></div></button>`);
@@ -939,12 +940,14 @@ const Voice = {
         if (s.thumbnail) th.style.backgroundImage = `url("${s.thumbnail}")`;
         else if (!s.isScreen) th.textContent = s.minimized ? t('Свёрнуто — развернётся при запуске') : t('Нет предпросмотра');
         el.querySelector('.src-name span').textContent = s.isScreen ? (screens.length > 1 ? s.name : t('Весь экран')) : s.name;
+        el.title = s.name; // длинный заголовок обрезан — целиком он виден в подсказке
         el.onclick = () => { selected = s.id; renderGrid(); };
         el.ondblclick = () => { selected = s.id; go(); };
         grid.appendChild(el);
       }
+      grid.scrollTop = top;
     };
-    body.querySelector('.tabs').onclick = e => { const b = e.target.closest('[data-t]'); if (b) { tab = b.dataset.t; renderGrid(); } };
+    body.querySelector('.tabs').onclick = e => { const b = e.target.closest('[data-t]'); if (b) { tab = b.dataset.t; grid.scrollTop = 0; renderGrid(); } };
     const seg = body.querySelector('#q-seg');
     const renderSeg = () => {
       seg.innerHTML = Object.entries(QUALITY).map(([k, q]) => `<button data-q="${k}" class="${k === quality ? 'on' : ''}">${q.label} <span style="font-weight:400;opacity:.75">${t(q.sub)}</span></button>`).join('');

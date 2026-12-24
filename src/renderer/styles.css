@@ -624,8 +624,9 @@ button.m-reply:hover { color: var(--text-strong); }
 .tabs { display: flex; gap: 4px; background: var(--bg-rail); border-radius: 8px; padding: 4px; }
 .tabs button { flex: 1; padding: 8px; border-radius: 6px; color: var(--text-muted); font-weight: 600; font-size: 14px; }
 .tabs button.on { background: var(--bg-input); color: var(--text-strong); }
-.src-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; min-height: 160px; }
-.src { border-radius: 8px; padding: 6px; background: var(--bg-side); border: 2px solid transparent; text-align: left; transition: border-color .12s; }
+/* minmax(0, …) — чтобы длинный заголовок окна не растягивал плитку; прокрутка своя, только вниз */
+.src-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-content: start; gap: 12px; height: clamp(176px, 100vh - 440px, 352px); overflow: hidden auto; padding-right: 4px; }
+.src { min-width: 0; border-radius: 8px; padding: 6px; background: var(--bg-side); border: 2px solid transparent; text-align: left; transition: border-color .12s; }
 .src:hover { border-color: var(--btn-hover); }
 .src.on { border-color: var(--accent); }
 .src .src-th { aspect-ratio: 16/9; border-radius: 4px; background: #111 center/contain no-repeat; display: flex; align-items: center; justify-content: center; padding: 8px; text-align: center; font-size: 12.5px; color: #b5bac1; }
@@ -851,7 +852,7 @@ html.mobile body { user-select: none; -webkit-tap-highlight-color: transparent; 
   .row > .field[style*="width"] { width: 100% !important; }
   .overlay { padding: 10px; align-items: end; }
   .modal { width: 100%; max-height: 92vh; }
-  .src-grid { grid-template-columns: 1fr 1fr; }
+  .src-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .lightbox img { max-width: 100vw; }
 
   .settings { flex-direction: column; }
